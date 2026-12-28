@@ -16,7 +16,7 @@ inputs:
   image-tag:
     description: The tag of the scanner images in registry.sweet.security.
     required: false
-    default: dev-shiftleft
+    default: prod
 outputs:
   scanners:
     description: The scanners Sweet asked for, separated by spaces.
@@ -57,6 +57,7 @@ runs:
         upload=$(jq -er .uploadToken <<<"$task") || { echo "::error::Sweet gave no upload token for run $RUN_ID"; exit 1; }
         echo "::add-mask::$upload"
         (umask 077 && printf %s "$upload" > "$RUNNER_TEMP/sweet-upload-token")
+        jq -c '.images // {}' <<<"$task" > "$RUNNER_TEMP/sweet-images.json"
         echo "scanners=$(jq -er '.scanners | join(" ")' <<<"$task")" >> "$GITHUB_OUTPUT"
     - name: Scan
       shell: bash
@@ -81,7 +82,7 @@ runs:
           code=0
           docker run --rm -v "$RUNNER_TEMP/src:/src:ro" -e SWEET_UPLOAD_TOKEN \
             -e "SWEETIAC_SERVER_URL=$SWEET_URL" -e "SWEETSAST_SERVER_URL=$SWEET_URL" \
-            "registry.sweet.security/$image:$IMAGE_TAG" "${args[@]}" --run-id "$RUN_ID" /src || code=$?
+            "$(jq -r --arg s "$scanner" --arg d "registry.sweet.security/$image:$IMAGE_TAG" '.[$s] // $d' "$RUNNER_TEMP/sweet-images.json")" "${args[@]}" --run-id "$RUN_ID" /src || code=$?
           echo "::endgroup::"
           if [ "$code" -gt 1 ]; then
             echo "::error::The $scanner scan failed (exit code $code)"

@@ -54,6 +54,9 @@ runs:
         git init -q "$RUNNER_TEMP/src"
         git -C "$RUNNER_TEMP/src" fetch -q --depth=1 "$(jq -er .repo.cloneUrl <<<"$task")" "$(jq -er .head <<<"$task")"
         git -C "$RUNNER_TEMP/src" checkout -q FETCH_HEAD
+        upload=$(jq -er .uploadToken <<<"$task") || { echo "::error::Sweet gave no upload token for run $RUN_ID"; exit 1; }
+        echo "::add-mask::$upload"
+        (umask 077 && printf %s "$upload" > "$RUNNER_TEMP/sweet-upload-token")
         echo "scanners=$(jq -er '.scanners | join(" ")' <<<"$task")" >> "$GITHUB_OUTPUT"
     - name: Scan
       shell: bash
@@ -64,10 +67,9 @@ runs:
         SCANNERS: ${{ steps.task.outputs.scanners }}
       run: |
         set -uo pipefail
-        if [ -z "${SWEET_API_KEY:-}" ]; then
-          echo "::error::SWEET_API_KEY is not set. Pass it to this step as env from an Actions secret."
-          exit 1
-        fi
+        SWEET_UPLOAD_TOKEN=$(cat "$RUNNER_TEMP/sweet-upload-token")
+        rm -f "$RUNNER_TEMP/sweet-upload-token"
+        export SWEET_UPLOAD_TOKEN
         failed=0
         for scanner in $SCANNERS; do
           case $scanner in
@@ -77,7 +79,7 @@ runs:
           esac
           echo "::group::$scanner"
           code=0
-          docker run --rm -v "$RUNNER_TEMP/src:/src:ro" -e SWEET_API_KEY \
+          docker run --rm -v "$RUNNER_TEMP/src:/src:ro" -e SWEET_UPLOAD_TOKEN \
             -e "SWEETIAC_SERVER_URL=$SWEET_URL" -e "SWEETSAST_SERVER_URL=$SWEET_URL" \
             "registry.sweet.security/$image:$IMAGE_TAG" "${args[@]}" --run-id "$RUN_ID" /src || code=$?
           echo "::endgroup::"

@@ -1,0 +1,89 @@
+name: Sweet scan
+description: Scan a repository with Sweet's scanners on your runner and send the results to Sweet. Your code stays on the runner.
+author: Sweet Security
+branding:
+  icon: shield
+  color: purple
+inputs:
+  run-id:
+    description: The Sweet run to scan. Sweet passes it as the run_id input of the workflow_dispatch event.
+    required: false
+    default: ${{ github.event.inputs.run_id }}
+  sweet-url:
+    description: Sweet's API URL.
+    required: false
+    default: ${{ github.event.inputs.sweet_url || 'https://ace.sweet.security' }}
+  image-tag:
+    description: The tag of the scanner images in registry.sweet.security.
+    required: false
+    default: dev-shiftleft
+outputs:
+  scanners:
+    description: The scanners Sweet asked for, separated by spaces.
+    value: ${{ steps.task.outputs.scanners }}
+runs:
+  using: composite
+  steps:
+    - name: Check out the repository to scan
+      id: task
+      shell: bash
+      env:
+        RUN_ID: ${{ inputs.run-id }}
+        SWEET_URL: ${{ inputs.sweet-url }}
+      run: |
+        set -euo pipefail
+        if [ -z "$RUN_ID" ]; then
+          echo "::error::No Sweet run id. Pass run-id, or start the workflow from Sweet."
+          exit 1
+        fi
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::No OIDC token. Give the job the permission id-token: write."
+          exit 1
+        fi
+        oidc=$(curl -sS --fail-with-body --retry 3 -H @<(echo "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN") "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ace" | jq -er .value)
+        echo "::add-mask::$oidc"
+        if ! task=$(curl -sS --fail-with-body -H @<(echo "Authorization: Bearer $oidc") "$SWEET_URL/v2/run/$RUN_ID/task"); then
+          echo "::error::Sweet did not return the task of run $RUN_ID: $task"
+          exit 1
+        fi
+        token=$(jq -er .checkoutToken <<<"$task")
+        echo "::add-mask::$token"
+        basic=$(printf 'x-access-token:%s' "$token" | base64 -w0)
+        echo "::add-mask::$basic"
+        export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $basic"
+        git init -q "$RUNNER_TEMP/src"
+        git -C "$RUNNER_TEMP/src" fetch -q --depth=1 "$(jq -er .repo.cloneUrl <<<"$task")" "$(jq -er .head <<<"$task")"
+        git -C "$RUNNER_TEMP/src" checkout -q FETCH_HEAD
+        echo "scanners=$(jq -er '.scanners | join(" ")' <<<"$task")" >> "$GITHUB_OUTPUT"
+    - name: Scan
+      shell: bash
+      env:
+        RUN_ID: ${{ inputs.run-id }}
+        SWEET_URL: ${{ inputs.sweet-url }}
+        IMAGE_TAG: ${{ inputs.image-tag }}
+        SCANNERS: ${{ steps.task.outputs.scanners }}
+      run: |
+        set -uo pipefail
+        if [ -z "${SWEET_API_KEY:-}" ]; then
+          echo "::error::SWEET_API_KEY is not set. Pass it to this step as env from an Actions secret."
+          exit 1
+        fi
+        failed=0
+        for scanner in $SCANNERS; do
+          case $scanner in
+            iac) image=sweetiac; args=(scan) ;;
+            sast | secrets) image=sweetsast; args=(scan --mode "$scanner") ;;
+            *) echo "::warning::This version of sweet-security/scan-action does not know the scanner $scanner. Update the action."; continue ;;
+          esac
+          echo "::group::$scanner"
+          code=0
+          docker run --rm -v "$RUNNER_TEMP/src:/src:ro" -e SWEET_API_KEY \
+            -e "SWEETIAC_SERVER_URL=$SWEET_URL" -e "SWEETSAST_SERVER_URL=$SWEET_URL" \
+            "registry.sweet.security/$image:$IMAGE_TAG" "${args[@]}" --run-id "$RUN_ID" /src || code=$?
+          echo "::endgroup::"
+          if [ "$code" -gt 1 ]; then
+            echo "::error::The $scanner scan failed (exit code $code)"
+            failed=1
+          fi
+        done
+        exit "$failed"

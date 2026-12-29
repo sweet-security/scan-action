@@ -1,5 +1,5 @@
 name: Sweet scan
-description: Scan a repository with Sweet's scanners on your runner and send the results to Sweet. Your code stays on the runner.
+description: Scan a repository with Sweet's scanners on your runner and send the results to Sweet. Your code stays on the runner. Started by Sweet it scans the run Sweet names; in your own workflow it scans the checked-out code.
 author: Sweet Security
 branding:
   icon: shield
@@ -13,35 +13,57 @@ inputs:
     description: Sweet's API URL.
     required: false
     default: ${{ github.event.inputs.sweet_url || 'https://ace.sweet.security' }}
+  scanners:
+    description: In your own workflow, the scanners to run, separated by spaces (iac, sast, secrets). Sweet's runs choose their own.
+    required: false
+    default: iac sast secrets
   image-tag:
     description: The tag of the scanner images in registry.sweet.security.
     required: false
     default: prod
 outputs:
   scanners:
-    description: The scanners Sweet asked for, separated by spaces.
+    description: The scanners that ran, separated by spaces.
     value: ${{ steps.task.outputs.scanners }}
 runs:
   using: composite
   steps:
-    - name: Check out the repository to scan
+    - name: Get the code and an upload token
       id: task
       shell: bash
       env:
         RUN_ID: ${{ inputs.run-id }}
         SWEET_URL: ${{ inputs.sweet-url }}
+        SCANNERS: ${{ inputs.scanners }}
       run: |
         set -euo pipefail
-        if [ -z "$RUN_ID" ]; then
-          echo "::error::No Sweet run id. Pass run-id, or start the workflow from Sweet."
-          exit 1
-        fi
         if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-          echo "::error::No OIDC token. Give the job the permission id-token: write."
+          echo "::error::Sweet needs the job's OIDC token. Add to the job: permissions: { id-token: write, contents: read }"
           exit 1
         fi
         oidc=$(curl -sS --fail-with-body --retry 3 -H @<(echo "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN") "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ace" | jq -er .value)
         echo "::add-mask::$oidc"
+        if [ -z "$RUN_ID" ]; then
+          if [ ! -d "$GITHUB_WORKSPACE/.git" ]; then
+            echo "::error::No code to scan. Run actions/checkout before sweet-security/scan-action."
+            exit 1
+          fi
+          status=$(curl -sS -o "$RUNNER_TEMP/sweet-token.json" -w '%{http_code}' -X POST -H @<(echo "Authorization: Bearer $oidc") "$SWEET_URL/v2/scan/token") || status=000
+          case $status in
+            200 | 201) ;;
+            403) echo "::error::Sweet does not scan $GITHUB_REPOSITORY. Connect its GitHub organization in Sweet and include this repository."; exit 1 ;;
+            401) echo "::error::Sweet refused this job's OIDC token: $(cat "$RUNNER_TEMP/sweet-token.json")"; exit 1 ;;
+            *) echo "::error::Sweet did not give an upload token ($status): $(cat "$RUNNER_TEMP/sweet-token.json" 2>/dev/null)"; exit 1 ;;
+          esac
+          upload=$(jq -er .uploadToken "$RUNNER_TEMP/sweet-token.json")
+          rm -f "$RUNNER_TEMP/sweet-token.json"
+          echo "::add-mask::$upload"
+          (umask 077 && printf %s "$upload" > "$RUNNER_TEMP/sweet-upload-token")
+          echo '{}' > "$RUNNER_TEMP/sweet-images.json"
+          echo "src=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+          echo "scanners=$SCANNERS" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         if ! task=$(curl -sS --fail-with-body -H @<(echo "Authorization: Bearer $oidc") "$SWEET_URL/v2/run/$RUN_ID/task"); then
           echo "::error::Sweet did not return the task of run $RUN_ID: $task"
           exit 1
@@ -58,6 +80,7 @@ runs:
         echo "::add-mask::$upload"
         (umask 077 && printf %s "$upload" > "$RUNNER_TEMP/sweet-upload-token")
         jq -c '.images // {}' <<<"$task" > "$RUNNER_TEMP/sweet-images.json"
+        echo "src=$RUNNER_TEMP/src" >> "$GITHUB_OUTPUT"
         echo "scanners=$(jq -er '.scanners | join(" ")' <<<"$task")" >> "$GITHUB_OUTPUT"
     - name: Scan
       shell: bash
@@ -66,12 +89,23 @@ runs:
         SWEET_URL: ${{ inputs.sweet-url }}
         IMAGE_TAG: ${{ inputs.image-tag }}
         SCANNERS: ${{ steps.task.outputs.scanners }}
+        SRC: ${{ steps.task.outputs.src }}
       run: |
         set -uo pipefail
         SWEET_UPLOAD_TOKEN=$(cat "$RUNNER_TEMP/sweet-upload-token")
         rm -f "$RUNNER_TEMP/sweet-upload-token"
         export SWEET_UPLOAD_TOKEN
+        if [ -n "$RUN_ID" ]; then
+          mode=(--run-id "$RUN_ID")
+          github=()
+        else
+          mode=()
+          github=(-e GITHUB_ACTIONS -e GITHUB_ACTOR -e GITHUB_SHA -e GITHUB_REF_NAME -e GITHUB_BASE_REF -e GITHUB_HEAD_REF
+            -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY -e GITHUB_REPOSITORY_ID -e GITHUB_RUN_ID -e GITHUB_RUN_NUMBER
+            -e GITHUB_WORKFLOW -e GITHUB_EVENT_NAME -e GITHUB_EVENT_PATH=/github/event.json -v "$GITHUB_EVENT_PATH:/github/event.json:ro")
+        fi
         failed=0
+        blocked=()
         for scanner in $SCANNERS; do
           case $scanner in
             iac) image=sweetiac; args=(scan) ;;
@@ -80,13 +114,19 @@ runs:
           esac
           echo "::group::$scanner"
           code=0
-          docker run --rm -v "$RUNNER_TEMP/src:/src:ro" -e SWEET_UPLOAD_TOKEN \
+          docker run --rm -v "$SRC:/src:ro" -e SWEET_UPLOAD_TOKEN "${github[@]}" \
             -e "SWEETIAC_SERVER_URL=$SWEET_URL" -e "SWEETSAST_SERVER_URL=$SWEET_URL" \
-            "$(jq -r --arg s "$scanner" --arg d "registry.sweet.security/$image:$IMAGE_TAG" '.[$s] // $d' "$RUNNER_TEMP/sweet-images.json")" "${args[@]}" --run-id "$RUN_ID" /src || code=$?
+            "$(jq -r --arg s "$scanner" --arg d "registry.sweet.security/$image:$IMAGE_TAG" '.[$s] // $d' "$RUNNER_TEMP/sweet-images.json")" "${args[@]}" "${mode[@]}" /src || code=$?
           echo "::endgroup::"
           if [ "$code" -gt 1 ]; then
             echo "::error::The $scanner scan failed (exit code $code)"
             failed=1
+          elif [ "$code" -eq 1 ]; then
+            blocked+=("$scanner")
           fi
         done
+        if [ -z "$RUN_ID" ] && [ "${#blocked[@]}" -gt 0 ]; then
+          echo "::error::Sweet blocked this commit: ${blocked[*]} found new issues the scan rule blocks. See them in Sweet."
+          failed=1
+        fi
         exit "$failed"
